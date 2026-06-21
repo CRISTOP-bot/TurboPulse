@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -8,39 +9,88 @@ using System.Windows.Media.Media3D;
 
 namespace TurboPulse
 {
-    public class RacingGame : Window
-    {
-        const int SegCount = 35;
-        const double SegLength = 15.0;
-        const double RoadW = 18.0;
-        const double MaxSpeed = 120.0;
-        const double Accel = 40.0;
-        const double Brake = 60.0;
-        const double Friction = 15.0;
-        const double SteerSpeed = 3.5;
-        const double SpawnInterval = 0.8;
+    enum GameState { Menu, Playing, GameOver }
 
+    class TrafficCar
+    {
+        public ModelVisual3D Visual;
+        public double X, Z, Speed;
+        public double Width = 2.0, Height = 0.8, Depth = 4.0;
+    }
+
+    class CoinObj
+    {
+        public ModelVisual3D Visual;
+        public double X, Y, Z;
+        public bool Collected;
+        public double AnimPhase;
+    }
+
+    class PowerUp
+    {
+        public ModelVisual3D Visual;
+        public double X, Y, Z;
+        public string Type; // "boost", "shield"
+        public bool Collected;
+    }
+
+    public partial class RacingGame : Window
+    {
+        const int SegCount = 45;
+        const double SegLen = 14.0;
+        const double RoadW = 20.0;
+        const double MaxSpeed = 140.0;
+        const double Accel = 50.0;
+        const double Brake = 70.0;
+        const double Friction = 20.0;
+        const double SteerBase = 3.8;
+
+        // 3D
         Viewport3D viewport;
         PerspectiveCamera camera;
         Model3DGroup worldGroup;
         ModelVisual3D worldVisual;
-
         List<ModelVisual3D> segVisuals = new List<ModelVisual3D>();
         List<double> segZ = new List<double>();
         ModelVisual3D playerVisual;
+        double playerAngle;
 
-        List<ObstacleCar> traffic = new List<ObstacleCar>();
+        // Player
+        double carX, carSpeed;
+        int lives = 3, coinCount = 0;
+        double boostTimer, shieldTimer, comboCount, comboTimer;
+        const double MaxBoost = 5.0, MaxShield = 8.0;
 
-        double carX = 0, speed = 0;
-        double score = 0;
-        bool gameOver = false;
-        double spawnTimer = 0;
-        double totalTime = 0;
+        // Camera
+        double camPosX, camPosY, camPosZ;
+        double camLookX, camLookY, camLookZ;
+        double camShakeX, camShakeY, camShakeZ;
+
+        // Traffic
+        List<TrafficCar> traffic = new List<TrafficCar>();
+        double spawnTimer, difficulty = 1.0;
+
+        // Coins
+        List<CoinObj> coins = new List<CoinObj>();
+        double coinTimer;
+
+        // Power-ups
+        List<PowerUp> powerUps = new List<PowerUp>();
+        double puTimer;
+
+        // State
+        GameState state = GameState.Menu;
+        double score, highScore, totalDist, stateTimer;
         Random rnd = new Random();
         bool left, right, up, down;
+        DateTime lastFrame;
 
-        FrameworkElement hud;
-        TextBlock scoreText, speedText, gameOverText;
+        // UI
+        TextBlock uiScore, uiSpeed, uiCoins, uiLives, uiCombo;
+        TextBlock uiBoost, uiShield;
+        TextBlock menuTitle, menuStart, menuCredits;
+        TextBlock goTitle, goScore, goHigh, goRestart;
+        Grid overlayGrid;
 
         public RacingGame()
         {
@@ -48,19 +98,20 @@ namespace TurboPulse
             Width = 1200; Height = 800;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             Cursor = Cursors.None;
-            KeyDown += OnKey;
-            KeyUp += OnKeyUp;
+            WindowStyle = WindowStyle.None;
+            WindowState = WindowState.Maximized;
+            KeyDown += OnKey; KeyUp += OnKeyUp;
 
-            var grid = new Grid();
-            Content = grid;
+            var grid = new Grid(); Content = grid;
 
-            viewport = new Viewport3D();
-            grid.Children.Add(viewport);
+            viewport = new Viewport3D(); grid.Children.Add(viewport);
+            overlayGrid = new Grid(); grid.Children.Add(overlayGrid);
 
             SetupScene();
             BuildRoad();
             BuildPlayerCar();
-            BuildHUD(grid);
+            BuildUI();
+            lastFrame = DateTime.Now;
 
             CompositionTarget.Rendering += GameLoop;
         }
@@ -69,248 +120,291 @@ namespace TurboPulse
         {
             camera = new PerspectiveCamera
             {
-                Position = new Point3D(0, 8, 22),
-                LookDirection = new Vector3D(0, -1.5, -10),
+                Position = new Point3D(0, 5, -15),
+                LookDirection = new Vector3D(0, -2, 10),
                 UpDirection = new Vector3D(0, 1, 0),
-                FieldOfView = 60,
+                FieldOfView = 65,
                 NearPlaneDistance = 0.1,
-                FarPlaneDistance = 500
+                FarPlaneDistance = 600
             };
             viewport.Camera = camera;
+            camPosX = 0; camPosY = 5; camPosZ = -15;
 
             worldGroup = new Model3DGroup();
             worldVisual = new ModelVisual3D { Content = worldGroup };
             viewport.Children.Add(worldVisual);
 
-            worldGroup.Children.Add(new AmbientLight(Color.FromRgb(40, 45, 60)));
+            worldGroup.Children.Add(new AmbientLight(Color.FromRgb(35, 40, 55)));
             worldGroup.Children.Add(new DirectionalLight(
-                Color.FromRgb(200, 210, 230), new Vector3D(0.3, -1, -0.5)));
+                Color.FromRgb(190, 200, 220), new Vector3D(0.3, -1, -0.6)));
 
-            var skyMesh = MeshUtils.CreateBox(400, 250, 1);
-            var skyMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(25, 35, 70)));
-            var skyModel = new GeometryModel3D(skyMesh, skyMat) { BackMaterial = skyMat };
-            skyModel.Transform = new TranslateTransform3D(0, 90, -180);
-            worldGroup.Children.Add(skyModel);
+            var skyM = MeshUtils.CreateBox(500, 300, 1);
+            var skyMat = new DiffuseMaterial(
+                new LinearGradientBrush(Color.FromRgb(15, 20, 50), Color.FromRgb(80, 140, 200), 90));
+            var sky = new GeometryModel3D(skyM, skyMat) { BackMaterial = skyMat };
+            sky.Transform = new TranslateTransform3D(0, 110, -220);
+            worldGroup.Children.Add(sky);
 
-            var sunMesh = MeshUtils.CreateBox(6, 6, 0.2);
-            var sunMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(255, 220, 100)));
-            var sunModel = new GeometryModel3D(sunMesh, sunMat) { BackMaterial = sunMat };
-            sunModel.Transform = new TranslateTransform3D(40, 55, -170);
-            worldGroup.Children.Add(sunModel);
+            var sunM = MeshUtils.CreateBox(8, 8, 0.5);
+            var sunMat = new EmissiveMaterial(new SolidColorBrush(Color.FromRgb(255, 230, 120)));
+            var sun = new GeometryModel3D(sunM, sunMat) { BackMaterial = sunMat };
+            sun.Transform = new TranslateTransform3D(50, 70, -190);
+            worldGroup.Children.Add(sun);
         }
 
         void BuildRoad()
         {
-            var treeRnd = new Random(42);
+            var tr = new Random(42);
             for (int i = 0; i < SegCount; i++)
             {
-                var group = new Model3DGroup();
+                var g = new Model3DGroup();
 
-                var roadMesh = MeshUtils.CreateBox(RoadW, 0.3, SegLength);
-                var roadMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(60, 60, 65)));
-                var roadModel = new GeometryModel3D(roadMesh, roadMat) { BackMaterial = roadMat };
-                group.Children.Add(roadModel);
+                var roadM = MeshUtils.CreateBox(RoadW, 0.3, SegLen);
+                var roadMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(55, 55, 60)));
+                g.Children.Add(new GeometryModel3D(roadM, roadMat) { BackMaterial = roadMat });
 
-                double grassW = 20;
-                var grassMesh = MeshUtils.CreateBox(grassW, 0.15, SegLength);
-                var grassMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(35, 130, 55)));
-                var grassModel = new GeometryModel3D(grassMesh, grassMat) { BackMaterial = grassMat };
-                grassModel.Transform = new TranslateTransform3D(RoadW / 2 + grassW / 2, -0.08, 0);
-                group.Children.Add(grassModel);
-                var grassModel2 = new GeometryModel3D(grassMesh, grassMat) { BackMaterial = grassMat };
-                grassModel2.Transform = new TranslateTransform3D(-(RoadW / 2 + grassW / 2), -0.08, 0);
-                group.Children.Add(grassModel2);
-
-                double shoulderW = 1.0;
-                for (int side = -1; side <= 1; side += 2)
+                double grassW = 22;
+                var grasM = MeshUtils.CreateBox(grassW, 0.15, SegLen);
+                var grasMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(30, 125, 50)));
+                for (int s = -1; s <= 1; s += 2)
                 {
-                    var shMesh = MeshUtils.CreateBox(shoulderW, 0.25, SegLength);
-                    var shMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(220, 220, 220)));
-                    var shModel = new GeometryModel3D(shMesh, shMat) { BackMaterial = shMat };
-                    shModel.Transform = new TranslateTransform3D(side * (RoadW / 2 + shoulderW / 2), 0, 0);
-                    group.Children.Add(shModel);
+                    var gm = new GeometryModel3D(grasM, grasMat) { BackMaterial = grasMat };
+                    gm.Transform = new TranslateTransform3D(s * (RoadW / 2 + grassW / 2), -0.08, 0);
+                    g.Children.Add(gm);
                 }
 
-                double railW = 0.1, railH = 0.4;
-                double railX = RoadW / 2 + 0.8;
-                for (int side = -1; side <= 1; side += 2)
+                double shW = 0.8;
+                var shMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(220, 220, 220)));
+                for (int s = -1; s <= 1; s += 2)
                 {
-                    var railMesh = MeshUtils.CreateBox(railW, railH, SegLength);
-                    var railMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(200, 180, 100)));
-                    var railModel = new GeometryModel3D(railMesh, railMat) { BackMaterial = railMat };
-                    railModel.Transform = new TranslateTransform3D(side * railX, 0.2, 0);
-                    group.Children.Add(railModel);
+                    var shM = MeshUtils.CreateBox(shW, 0.2, SegLen);
+                    var sm = new GeometryModel3D(shM, shMat) { BackMaterial = shMat };
+                    sm.Transform = new TranslateTransform3D(s * (RoadW / 2 + shW / 2), 0, 0);
+                    g.Children.Add(sm);
+                }
 
-                    double postH = 0.55;
+                double railX = RoadW / 2 + 0.6;
+                var railMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(190, 170, 90)));
+                for (int s = -1; s <= 1; s += 2)
+                {
+                    var rM = MeshUtils.CreateBox(0.08, 0.35, SegLen);
+                    var rm = new GeometryModel3D(rM, railMat) { BackMaterial = railMat };
+                    rm.Transform = new TranslateTransform3D(s * railX, 0.18, 0);
+                    g.Children.Add(rm);
                     for (int p = 0; p < 3; p++)
                     {
-                        var postMesh = MeshUtils.CreateBox(0.08, postH, 0.08);
-                        var postMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(160, 140, 80)));
-                        var post = new GeometryModel3D(postMesh, postMat) { BackMaterial = postMat };
-                        post.Transform = new TranslateTransform3D(side * railX, postH / 2, -SegLength / 2 + 2 + p * 5.5);
-                        group.Children.Add(post);
+                        var pM = MeshUtils.CreateBox(0.06, 0.5, 0.06);
+                        var pm = new GeometryModel3D(pM, railMat) { BackMaterial = railMat };
+                        pm.Transform = new TranslateTransform3D(s * railX, 0.25, -SegLen / 2 + 2 + p * 5);
+                        g.Children.Add(pm);
                     }
                 }
 
-                double laneX = -RoadW / 6;
+                var cMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(255, 200, 0)));
+                var cM = MeshUtils.CreateBox(0.12, 0.04, SegLen - 0.5);
+                g.Children.Add(new GeometryModel3D(cM, cMat) { BackMaterial = cMat });
+
+                double lx = -RoadW / 6;
+                var lMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(255, 255, 255)));
                 for (int lane = 0; lane < 2; lane++)
                 {
-                    var markMesh = MeshUtils.CreateBox(0.2, 0.05, 1.8);
-                    var markMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(255, 255, 255)));
-                    var markModel = new GeometryModel3D(markMesh, markMat);
-                    markModel.Transform = new TranslateTransform3D(laneX, 0.15, -SegLength / 2 + 1.5 + lane * 5.5);
-                    group.Children.Add(markModel);
+                    var lM = MeshUtils.CreateBox(0.15, 0.04, 1.8);
+                    var lm = new GeometryModel3D(lM, lMat);
+                    lm.Transform = new TranslateTransform3D(lx, 0.12, -SegLen / 2 + 1.5 + lane * 5.5);
+                    g.Children.Add(lm);
                 }
 
-                var centerMesh = MeshUtils.CreateBox(0.15, 0.05, SegLength - 0.5);
-                var centerMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(255, 200, 0)));
-                var centerModel = new GeometryModel3D(centerMesh, centerMat) { BackMaterial = centerMat };
-                group.Children.Add(centerModel);
-
-                for (int side = -1; side <= 1; side += 2)
+                for (int s = -1; s <= 1; s += 2)
                 {
-                    if (treeRnd.NextDouble() < 0.5)
+                    if (tr.NextDouble() < 0.45)
                     {
-                        double tx = (RoadW / 2 + 4 + treeRnd.NextDouble() * 5) * side;
-                        double tz = (treeRnd.NextDouble() - 0.5) * SegLength * 0.7;
-                        double ts = 0.7 + treeRnd.NextDouble() * 0.5;
+                        double tx = (RoadW / 2 + 4 + tr.NextDouble() * 5) * s;
+                        double tz = (tr.NextDouble() - 0.5) * SegLen * 0.6;
+                        double ts = 0.6 + tr.NextDouble() * 0.5;
 
-                        var trunkM = MeshUtils.CreateCylinder(0.2 * ts, 1.2 * ts, 6);
-                        var trunkMat2 = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(80, 55, 25)));
-                        var trunk = new GeometryModel3D(trunkM, trunkMat2) { BackMaterial = trunkMat2 };
-                        trunk.Transform = new TranslateTransform3D(tx, 0.6 * ts, tz);
-                        group.Children.Add(trunk);
+                        var tM = MeshUtils.CreateCylinder(0.18 * ts, 1.0 * ts, 6);
+                        var tMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(75, 50, 20)));
+                        var trk = new GeometryModel3D(tM, tMat) { BackMaterial = tMat };
+                        trk.Transform = new TranslateTransform3D(tx, 0.5 * ts, tz);
+                        g.Children.Add(trk);
 
-                        var foliageM = MeshUtils.CreateCone(1.0 * ts, 1.5 * ts, 8);
-                        var folMat = new DiffuseMaterial(new SolidColorBrush(
-                            Color.FromRgb(25, (byte)(130 + treeRnd.Next(50)), 35)));
-                        var foliage = new GeometryModel3D(foliageM, folMat) { BackMaterial = folMat };
-                        foliage.Transform = new TranslateTransform3D(tx, 1.6 * ts, tz);
-                        group.Children.Add(foliage);
+                        var fM = MeshUtils.CreateCone(0.9 * ts, 1.3 * ts, 8);
+                        var fMat = new DiffuseMaterial(new SolidColorBrush(
+                            Color.FromRgb(25, (byte)(120 + tr.Next(50)), 35)));
+                        var fl = new GeometryModel3D(fM, fMat) { BackMaterial = fMat };
+                        fl.Transform = new TranslateTransform3D(tx, 1.3 * ts, tz);
+                        g.Children.Add(fl);
                     }
                 }
 
-                double zPos = i * SegLength;
-                var visual = new ModelVisual3D { Content = group };
-                visual.Transform = new TranslateTransform3D(0, 0, -zPos);
-
-                segVisuals.Add(visual);
-                segZ.Add(-zPos);
-                viewport.Children.Add(visual);
+                double zPos = -i * SegLen;
+                var vis = new ModelVisual3D { Content = g };
+                vis.Transform = new TranslateTransform3D(0, 0, zPos);
+                segVisuals.Add(vis); segZ.Add(zPos);
+                viewport.Children.Add(vis);
             }
         }
 
         void BuildPlayerCar()
         {
-            var carGroup = new Model3DGroup();
+            var cg = new Model3DGroup();
 
-            var bodyMesh = MeshUtils.CreateBox(2.2, 0.6, 4.2);
-            var bodyMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(220, 50, 50)));
-            var body = new GeometryModel3D(bodyMesh, bodyMat) { BackMaterial = bodyMat };
-            body.Transform = new TranslateTransform3D(0, 0.3, 0);
-            carGroup.Children.Add(body);
+            var bM = MeshUtils.CreateBox(2.2, 0.55, 4.4);
+            var bMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(220, 40, 40)));
+            cg.Children.Add(new GeometryModel3D(bM, bMat) { BackMaterial = bMat });
 
-            var cabinMesh = MeshUtils.CreateBox(1.6, 0.45, 2.0);
-            var cabinMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(60, 70, 90)));
-            var cabin = new GeometryModel3D(cabinMesh, cabinMat) { BackMaterial = cabinMat };
-            cabin.Transform = new TranslateTransform3D(0, 0.75, -0.3);
-            carGroup.Children.Add(cabin);
+            var cbM = MeshUtils.CreateBox(1.6, 0.4, 2.2);
+            var cbMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(50, 60, 80)));
+            var cb = new GeometryModel3D(cbM, cbMat) { BackMaterial = cbMat };
+            cb.Transform = new TranslateTransform3D(0, 0.7, -0.4);
+            cg.Children.Add(cb);
 
-            var glassMesh = MeshUtils.CreateBox(1.4, 0.02, 1.6);
-            var glassMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(80, 140, 200)));
-            var glass = new GeometryModel3D(glassMesh, glassMat) { BackMaterial = glassMat };
-            glass.Transform = new TranslateTransform3D(0, 0.98, -0.3);
-            carGroup.Children.Add(glass);
+            var gM = MeshUtils.CreateBox(1.4, 0.02, 1.8);
+            var gMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(70, 130, 200)));
+            var gs = new GeometryModel3D(gM, gMat) { BackMaterial = gMat };
+            gs.Transform = new TranslateTransform3D(0, 0.92, -0.4);
+            cg.Children.Add(gs);
 
-            double wheelW = 0.3, wheelR = 0.35;
-            double[] wheelXs = { -1.3, 1.3 };
-            double[] wheelZs = { -1.5, 1.5 };
-            foreach (var wx in wheelXs)
-                foreach (var wz in wheelZs)
+            double wr = 0.3, ww = 0.35;
+            var wMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(15, 15, 15)));
+            foreach (var wx in new[] { -1.35, 1.35 })
+                foreach (var wz in new[] { -1.6, 1.6 })
                 {
-                    var wMesh = MeshUtils.CreateCylinder(wheelR, wheelW, 8);
-                    var wMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(20, 20, 20)));
-                    var wheel = new GeometryModel3D(wMesh, wMat) { BackMaterial = wMat };
-                    wheel.Transform = new TranslateTransform3D(wx, -0.1, wz);
-                    carGroup.Children.Add(wheel);
+                    var wM = MeshUtils.CreateCylinder(wr, ww, 8);
+                    var w = new GeometryModel3D(wM, wMat) { BackMaterial = wMat };
+                    w.Transform = new TranslateTransform3D(wx, -0.15, wz);
+                    cg.Children.Add(w);
                 }
 
-            var headMesh = MeshUtils.CreateBox(0.4, 0.2, 0.1);
-            var headMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(255, 220, 150)));
-            var headLight = new GeometryModel3D(headMesh, headMat) { BackMaterial = headMat };
-            headLight.Transform = new TranslateTransform3D(0, 0.2, 2.1);
-            carGroup.Children.Add(headLight);
+            var hM = MeshUtils.CreateBox(0.5, 0.15, 0.1);
+            var hMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(255, 230, 160)));
+            var hl = new GeometryModel3D(hM, hMat) { BackMaterial = hMat };
+            hl.Transform = new TranslateTransform3D(0, 0.15, 2.2);
+            cg.Children.Add(hl);
 
-            var tailMesh = MeshUtils.CreateBox(0.8, 0.15, 0.1);
-            var tailMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(255, 0, 0)));
-            var tailLights = new GeometryModel3D(tailMesh, tailMat) { BackMaterial = tailMat };
-            tailLights.Transform = new TranslateTransform3D(0, 0.2, -2.1);
-            carGroup.Children.Add(tailLights);
+            var taM = MeshUtils.CreateBox(1.0, 0.12, 0.1);
+            var taMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(255, 20, 20)));
+            var tl = new GeometryModel3D(taM, taMat) { BackMaterial = taMat };
+            tl.Transform = new TranslateTransform3D(0, 0.15, -2.2);
+            cg.Children.Add(tl);
 
-            playerVisual = new ModelVisual3D();
-            playerVisual.Content = carGroup;
-            playerVisual.Transform = new TranslateTransform3D(0, 0.3, 18);
+            var spM = MeshUtils.CreateBox(1.8, 0.04, 0.3);
+            var spMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(200, 200, 200)));
+            var sp = new GeometryModel3D(spM, spMat) { BackMaterial = spMat };
+            sp.Transform = new TranslateTransform3D(0, -0.1, -2.3);
+            cg.Children.Add(sp);
+
+            playerVisual = new ModelVisual3D { Content = cg };
+            playerVisual.Transform = new TranslateTransform3D(0, 0.25, 0);
             viewport.Children.Add(playerVisual);
         }
 
-        void BuildHUD(Grid grid)
+        void BuildUI()
         {
-            var stack = new StackPanel
+            var bg = new Grid();
+            overlayGrid.Children.Add(bg);
+
+            uiSpeed = MakeText(36, Color.FromRgb(0, 220, 255), "0 km/h", 20, HorizontalAlignment.Left, VerticalAlignment.Top);
+            uiSpeed.Margin = new Thickness(20, 60, 0, 0);
+            bg.Children.Add(uiSpeed);
+
+            uiScore = MakeText(22, Color.FromRgb(255, 220, 50), "Score: 0", 20, HorizontalAlignment.Left, VerticalAlignment.Top);
+            uiScore.Margin = new Thickness(20, 105, 0, 0);
+            bg.Children.Add(uiScore);
+
+            uiCoins = MakeText(22, Color.FromRgb(255, 200, 0), "Coins: 0 +0", 20, HorizontalAlignment.Left, VerticalAlignment.Top);
+            uiCoins.Margin = new Thickness(20, 135, 0, 0);
+            bg.Children.Add(uiCoins);
+
+            uiLives = MakeText(22, Color.FromRgb(255, 80, 80), "❤❤❤", 20, HorizontalAlignment.Right, VerticalAlignment.Top);
+            uiLives.Margin = new Thickness(0, 20, 20, 0);
+            bg.Children.Add(uiLives);
+
+            uiCombo = MakeText(18, Color.FromRgb(255, 150, 255), "", 20, HorizontalAlignment.Right, VerticalAlignment.Top);
+            uiCombo.Margin = new Thickness(0, 55, 20, 0);
+            bg.Children.Add(uiCombo);
+
+            uiBoost = MakeText(16, Color.FromRgb(0, 255, 200), "", 20, HorizontalAlignment.Left, VerticalAlignment.Top);
+            uiBoost.Margin = new Thickness(20, 170, 0, 0);
+            bg.Children.Add(uiBoost);
+
+            uiShield = MakeText(16, Color.FromRgb(100, 200, 255), "", 20, HorizontalAlignment.Left, VerticalAlignment.Top);
+            uiShield.Margin = new Thickness(20, 195, 0, 0);
+            bg.Children.Add(uiShield);
+
+            menuTitle = MakeText(72, Color.FromRgb(255, 220, 50), "TURBO PULSE", FontWeights.Bold, HorizontalAlignment.Center, VerticalAlignment.Center);
+            menuTitle.Margin = new Thickness(0, -120, 0, 0);
+            bg.Children.Add(menuTitle);
+
+            var sub = MakeText(24, Color.FromRgb(150, 200, 255), "3D Racing", FontWeights.Normal, HorizontalAlignment.Center, VerticalAlignment.Center);
+            sub.Margin = new Thickness(0, -60, 0, 0);
+            bg.Children.Add(sub);
+
+            menuStart = MakeText(28, Color.FromRgb(0, 255, 200), "Press SPACE to Start", FontWeights.Bold, HorizontalAlignment.Center, VerticalAlignment.Center);
+            menuStart.Margin = new Thickness(0, 40, 0, 0);
+            bg.Children.Add(menuStart);
+
+            menuCredits = MakeText(16, Color.FromRgb(120, 120, 140), "← → Move  |  ↑ Accelerate  |  ↓ Brake  |  Collect coins & avoid traffic", FontWeights.Normal, HorizontalAlignment.Center, VerticalAlignment.Center);
+            menuCredits.Margin = new Thickness(0, 90, 0, 0);
+            bg.Children.Add(menuCredits);
+
+            goTitle = MakeText(60, Color.FromRgb(255, 50, 50), "GAME OVER", FontWeights.Bold, HorizontalAlignment.Center, VerticalAlignment.Center);
+            goTitle.Margin = new Thickness(0, -120, 0, 0);
+            goTitle.Visibility = Visibility.Hidden;
+            bg.Children.Add(goTitle);
+
+            goScore = MakeText(28, Color.FromRgb(255, 220, 50), "", FontWeights.Bold, HorizontalAlignment.Center, VerticalAlignment.Center);
+            goScore.Margin = new Thickness(0, -40, 0, 0);
+            goScore.Visibility = Visibility.Hidden;
+            bg.Children.Add(goScore);
+
+            goHigh = MakeText(22, Color.FromRgb(200, 200, 200), "", FontWeights.Normal, HorizontalAlignment.Center, VerticalAlignment.Center);
+            goHigh.Margin = new Thickness(0, 5, 0, 0);
+            goHigh.Visibility = Visibility.Hidden;
+            bg.Children.Add(goHigh);
+
+            goRestart = MakeText(26, Color.FromRgb(0, 255, 200), "Press SPACE to Restart", FontWeights.Bold, HorizontalAlignment.Center, VerticalAlignment.Center);
+            goRestart.Margin = new Thickness(0, 70, 0, 0);
+            goRestart.Visibility = Visibility.Hidden;
+            bg.Children.Add(goRestart);
+        }
+
+        TextBlock MakeText(double size, Color color, string text, double weight, HorizontalAlignment ha, VerticalAlignment va)
+        {
+            return new TextBlock
             {
-                Margin = new Thickness(20),
-                VerticalAlignment = VerticalAlignment.Top,
-                HorizontalAlignment = HorizontalAlignment.Left
+                FontSize = size,
+                FontWeight = weight >= 30 ? FontWeights.Bold : FontWeights.Normal,
+                Foreground = new SolidColorBrush(color),
+                Text = text,
+                HorizontalAlignment = ha,
+                VerticalAlignment = va,
+                Effect = new System.Windows.Media.Effects.DropShadowEffect
+                {
+                    Color = Colors.Black,
+                    Direction = 0,
+                    ShadowDepth = 2,
+                    Opacity = 0.6,
+                    BlurRadius = 4
+                }
             };
+        }
 
-            scoreText = new TextBlock
+        TextBlock MakeText(double size, Color color, string text, FontWeight weight, HorizontalAlignment ha, VerticalAlignment va)
+        {
+            return new TextBlock
             {
-                FontSize = 24,
-                FontWeight = FontWeights.Bold,
-                Foreground = new SolidColorBrush(Color.FromRgb(255, 220, 50)),
-                Text = "Score: 0"
+                FontSize = size,
+                FontWeight = weight,
+                Foreground = new SolidColorBrush(color),
+                Text = text,
+                HorizontalAlignment = ha,
+                VerticalAlignment = va,
+                Effect = new System.Windows.Media.Effects.DropShadowEffect
+                {
+                    Color = Colors.Black, ShadowDepth = 2, Opacity = 0.6, BlurRadius = 4
+                }
             };
-
-            speedText = new TextBlock
-            {
-                FontSize = 40,
-                FontWeight = FontWeights.Bold,
-                Foreground = new SolidColorBrush(Color.FromRgb(0, 220, 255)),
-                Text = "0 km/h",
-                Margin = new Thickness(0, 5, 0, 0)
-            };
-
-            gameOverText = new TextBlock
-            {
-                FontSize = 60,
-                FontWeight = FontWeights.Bold,
-                Foreground = new SolidColorBrush(Color.FromRgb(255, 50, 50)),
-                Text = "GAME OVER",
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Visibility = Visibility.Hidden
-            };
-
-            var restartText = new TextBlock
-            {
-                FontSize = 20,
-                Foreground = new SolidColorBrush(Color.FromRgb(200, 200, 200)),
-                Text = "Press R to restart",
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 80, 0, 0),
-                Visibility = Visibility.Hidden
-            };
-            restartText.Name = "restartText";
-
-            var centerPanel = new Grid();
-            centerPanel.Children.Add(gameOverText);
-            centerPanel.Children.Add(restartText);
-
-            stack.Children.Add(scoreText);
-            stack.Children.Add(speedText);
-            grid.Children.Add(stack);
-            grid.Children.Add(centerPanel);
-
-            hud = stack;
         }
 
         void OnKey(object s, KeyEventArgs e)
@@ -319,9 +413,13 @@ namespace TurboPulse
             if (e.Key == Key.Right) right = true;
             if (e.Key == Key.Up) up = true;
             if (e.Key == Key.Down) down = true;
-            if (e.Key == Key.R && gameOver) Restart();
-            if (e.Key == Key.Space && gameOver) Restart();
+            if (e.Key == Key.Space)
+            {
+                if (state == GameState.Menu) StartGame();
+                else if (state == GameState.GameOver) StartGame();
+            }
             if (e.Key == Key.Escape) Close();
+            if (e.Key == Key.R && state == GameState.GameOver) StartGame();
         }
 
         void OnKeyUp(object s, KeyEventArgs e)
@@ -332,152 +430,233 @@ namespace TurboPulse
             if (e.Key == Key.Down) down = false;
         }
 
-        void Restart()
+        void StartGame()
         {
-            carX = 0; speed = 0; score = 0; totalTime = 0;
-            traffic.Clear(); gameOver = false;
-            gameOverText.Visibility = Visibility.Hidden;
-            var parent = gameOverText.Parent as Grid;
-            if (parent != null)
-            {
-                foreach (var child in parent.Children)
-                {
-                    if (child is TextBlock tb && tb.Name == "restartText")
-                        tb.Visibility = Visibility.Hidden;
-                }
-            }
-            spawnTimer = 0;
+            state = GameState.Playing;
+            carX = 0; carSpeed = 0; score = 0; totalDist = 0;
+            lives = 3; coinCount = 0; comboCount = 0; comboTimer = 0;
+            boostTimer = 0; shieldTimer = 0; difficulty = 1.0;
+            spawnTimer = 0; coinTimer = 0; puTimer = 0; playerAngle = 0;
+
+            foreach (var t in traffic) { viewport.Children.Remove(t.Visual); }
+            traffic.Clear();
+            foreach (var c in coins) { viewport.Children.Remove(c.Visual); }
+            coins.Clear();
+            foreach (var p in powerUps) { viewport.Children.Remove(p.Visual); }
+            powerUps.Clear();
+
+            menuTitle.Visibility = Visibility.Hidden;
+            menuStart.Visibility = Visibility.Hidden;
+            menuCredits.Visibility = Visibility.Hidden;
+            goTitle.Visibility = Visibility.Hidden;
+            goScore.Visibility = Visibility.Hidden;
+            goHigh.Visibility = Visibility.Hidden;
+            goRestart.Visibility = Visibility.Hidden;
+
+            ShowUI(true);
+        }
+
+        void GameOver()
+        {
+            state = GameState.GameOver;
+            if (score > highScore) highScore = score;
+            ShowUI(false);
+
+            goTitle.Visibility = Visibility.Visible;
+            goScore.Text = $"Score: {(int)score}  |  Coins: {coinCount}";
+            goScore.Visibility = Visibility.Visible;
+            goHigh.Text = $"Best: {(int)highScore}";
+            goHigh.Visibility = Visibility.Visible;
+            goRestart.Visibility = Visibility.Visible;
+        }
+
+        void ShowUI(bool show)
+        {
+            var v = show ? Visibility.Visible : Visibility.Hidden;
+            uiScore.Visibility = v; uiSpeed.Visibility = v; uiCoins.Visibility = v;
+            uiLives.Visibility = v; uiCombo.Visibility = v; uiBoost.Visibility = v;
+            uiShield.Visibility = v;
+            if (!show)
+            { uiBoost.Text = ""; uiShield.Text = ""; uiCombo.Text = ""; }
         }
 
         void GameLoop(object s, EventArgs e)
         {
-            if (gameOver) return;
-
             var now = DateTime.Now;
-            double dt = (now - lastFrame).TotalSeconds;
-            if (dt > 0.05) dt = 0.05;
+            double delta = (now - lastFrame).TotalSeconds;
+            if (delta > 0.05) delta = 0.05;
+            dt = delta;
             lastFrame = now;
-            totalTime += dt;
+            stateTimer += dt;
+
+            if (state == GameState.Menu)
+            {
+                menuStart.Opacity = 0.5 + 0.5 * Math.Sin(stateTimer * 3);
+                return;
+            }
+            if (state == GameState.GameOver) return;
 
             UpdatePlayer(dt);
             UpdateRoad(dt);
             UpdateTraffic(dt);
-            UpdateCamera();
-            UpdateHUD();
+            UpdateCoins(dt);
+            UpdatePowerUps(dt);
+            UpdateCamera(dt);
+            UpdateUI();
         }
-
-        DateTime lastFrame = DateTime.Now;
 
         void UpdatePlayer(double dt)
         {
-            if (up) speed = Math.Min(speed + Accel * dt, MaxSpeed);
-            else if (down) speed = Math.Max(speed - Brake * dt, 0);
-            else speed = Math.Max(0, speed - Friction * dt);
+            double targetSpeed = 0;
+            if (up) targetSpeed = MaxSpeed;
+            else if (down) targetSpeed = MaxSpeed * 0.3;
+            else targetSpeed = 0;
 
-            if (left) carX -= SteerSpeed * dt * (1 + speed / MaxSpeed);
-            if (right) carX += SteerSpeed * dt * (1 + speed / MaxSpeed);
+            if (boostTimer > 0)
+            {
+                boostTimer -= dt;
+                targetSpeed *= 1.5;
+                if (boostTimer < 0) boostTimer = 0;
+            }
 
-            double maxX = RoadW / 2 - 1.5;
+            double accelRate = targetSpeed > carSpeed ? Accel : Friction * 2;
+            if (targetSpeed == 0) accelRate = Friction;
+            carSpeed += (targetSpeed - carSpeed) * Math.Min(1, accelRate * dt / 20);
+
+            if (carSpeed < 0.1 && targetSpeed == 0) carSpeed = 0;
+
+            double steer = SteerBase * (0.5 + 0.5 * carSpeed / MaxSpeed);
+            if (left) carX -= steer * dt;
+            if (right) carX += steer * dt;
+
+            double maxX = RoadW / 2 - 1.8;
             carX = Math.Min(Math.Max(carX, -maxX), maxX);
 
-            score += speed * dt * 0.5;
+            if (left || right)
+                playerAngle += (left ? -1 : 1) * 1.5 * dt * (carSpeed / MaxSpeed);
+            else
+                playerAngle *= Math.Max(0, 1 - 4 * dt);
 
-            playerVisual.Transform = new TranslateTransform3D(carX, 0.3, 18);
+            playerAngle = Math.Min(Math.Max(playerAngle, -0.5), 0.5);
+            score += carSpeed * dt * 0.3;
+
+            var trans = new Transform3DGroup();
+            trans.Children.Add(new RotateTransform3D(
+                new AxisAngleRotation3D(new Vector3D(0, 0, 1), playerAngle * 5)));
+            trans.Children.Add(new TranslateTransform3D(carX, 0.25, 0));
+            playerVisual.Transform = trans;
+
+            
+            if (comboTimer > 0) comboTimer -= dt;
+            else comboCount = 0;
         }
 
         void UpdateRoad(double dt)
         {
-            double move = speed * dt;
+            double move = carSpeed * dt;
             double minZ = double.MaxValue;
             for (int i = 0; i < SegCount; i++)
             {
                 segZ[i] += move;
                 if (segZ[i] < minZ) minZ = segZ[i];
             }
-
-            double recycleThreshold = SegLength;
             for (int i = 0; i < SegCount; i++)
             {
-                if (segZ[i] > recycleThreshold)
+                if (segZ[i] > SegLen)
                 {
-                    segZ[i] = minZ - SegLength;
+                    segZ[i] = minZ - SegLen;
                     minZ = segZ[i];
                 }
                 ((TranslateTransform3D)segVisuals[i].Transform).OffsetZ = segZ[i];
             }
 
-            foreach (var t in traffic)
-            {
-                t.Z += move;
-            }
+            foreach (var t in traffic) t.Z += move;
+            foreach (var c in coins) if (!c.Collected) c.Z += move;
+            foreach (var p in powerUps) if (!p.Collected) p.Z += move;
         }
 
-        void SpawnObstacle()
+        double dt;
+        void SpawnTraffic()
         {
-            var group = new Model3DGroup();
-
-            double h = 0.8, w = 2.0, d = 4.0;
-            var bodyMesh = MeshUtils.CreateBox(w, h, d);
-            Color color = Color.FromRgb(
-                (byte)rnd.Next(80, 220), (byte)rnd.Next(80, 220), (byte)rnd.Next(80, 220));
-            var bodyMat = new DiffuseMaterial(new SolidColorBrush(color));
-            var body = new GeometryModel3D(bodyMesh, bodyMat) { BackMaterial = bodyMat };
-            body.Transform = new TranslateTransform3D(0, 0.4, 0);
-            group.Children.Add(body);
-
-            var cabinMesh = MeshUtils.CreateBox(w * 0.7, h * 0.6, d * 0.5);
-            var cabinMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(
-                (byte)(color.R * 0.6), (byte)(color.G * 0.6), (byte)(color.B * 0.6))));
-            var cabin = new GeometryModel3D(cabinMesh, cabinMat) { BackMaterial = cabinMat };
-            cabin.Transform = new TranslateTransform3D(0, 0.9, -0.3);
-            group.Children.Add(cabin);
-
-            double xPos = (rnd.NextDouble() - 0.5) * (RoadW - 4);
-            xPos = Math.Min(Math.Max(xPos, -RoadW / 2 + 2), RoadW / 2 - 2);
-            double zPos = -(80 + rnd.NextDouble() * 120);
-
-            var visual = new ModelVisual3D { Content = group };
-            visual.Transform = new TranslateTransform3D(xPos, 0.3, zPos);
-            viewport.Children.Add(visual);
-
-            traffic.Add(new ObstacleCar
+            double interval = Math.Max(0.2, 0.8 - difficulty * 0.05);
+            spawnTimer += dt * carSpeed / 30;
+            if (spawnTimer >= interval && carSpeed > 10)
             {
-                Visual = visual,
-                X = xPos,
-                Z = zPos,
-                Speed = 5 + speed * 0.3 + rnd.NextDouble() * 10
-            });
+                spawnTimer = 0;
+                if (rnd.NextDouble() > 0.45 / difficulty) return;
+
+                var cg = new Model3DGroup();
+                bool isTruck = rnd.NextDouble() < 0.25;
+                double w = isTruck ? 2.4 : 1.8 + rnd.NextDouble() * 0.4;
+                double h = isTruck ? 1.4 : 0.7 + rnd.NextDouble() * 0.2;
+                double d = isTruck ? 5.5 : 3.5 + rnd.NextDouble() * 0.8;
+
+                Color col = Color.FromRgb(
+                    (byte)rnd.Next(60, 220), (byte)rnd.Next(60, 220), (byte)rnd.Next(60, 220));
+
+                var bM = MeshUtils.CreateBox(w, h, d);
+                var bMat = new DiffuseMaterial(new SolidColorBrush(col));
+                var body = new GeometryModel3D(bM, bMat) { BackMaterial = bMat };
+                body.Transform = new TranslateTransform3D(0, h / 2, 0);
+                cg.Children.Add(body);
+
+                if (!isTruck)
+                {
+                    var cbM = MeshUtils.CreateBox(w * 0.7, h * 0.5, d * 0.45);
+                    var cbMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(
+                        (byte)(col.R * 0.5), (byte)(col.G * 0.5), (byte)(col.B * 0.5))));
+                    var cb = new GeometryModel3D(cbM, cbMat) { BackMaterial = cbMat };
+                    cb.Transform = new TranslateTransform3D(0, h + h * 0.25, -d * 0.1);
+                    cg.Children.Add(cb);
+                }
+
+                double lane = rnd.Next(0, 4);
+                double xPos = -RoadW / 2 + 2.5 + lane * (RoadW - 5) / 3;
+                xPos = Math.Min(Math.Max(xPos, -RoadW / 2 + w / 2 + 0.5), RoadW / 2 - w / 2 - 0.5);
+                double zPos = -(80 + rnd.NextDouble() * 100) - d;
+
+                var vis = new ModelVisual3D { Content = cg };
+                vis.Transform = new TranslateTransform3D(xPos, 0, zPos);
+                viewport.Children.Add(vis);
+
+                traffic.Add(new TrafficCar
+                {
+                    Visual = vis, X = xPos, Z = zPos,
+                    Speed = 5 + difficulty * 8 + rnd.NextDouble() * 15,
+                    Width = w, Height = h, Depth = d
+                });
+            }
         }
 
         void UpdateTraffic(double dt)
         {
-            spawnTimer += dt * speed / 20;
-            if (spawnTimer >= SpawnInterval && speed > 5)
-            {
-                spawnTimer = 0;
-                if (rnd.NextDouble() < 0.5)
-                    SpawnObstacle();
-            }
+            SpawnTraffic();
+            difficulty = 1.0 + totalDist * 0.00005;
+            if (difficulty > 5) difficulty = 5;
 
-            var dead = new List<ObstacleCar>();
+            var dead = new List<TrafficCar>();
             foreach (var t in traffic)
             {
                 t.Z += t.Speed * dt;
-                if (t.Z > 40)
-                {
-                    dead.Add(t);
-                    continue;
-                }
+                if (t.Z > 40) { dead.Add(t); continue; }
 
-                double hx = carX, hz = 18;
-                double dx = hx - t.X, dz = hz - t.Z;
+                double dx = carX - t.X, dz = 0 - t.Z;
                 double dist = Math.Sqrt(dx * dx + dz * dz);
-                if (dist < 2.5 && Math.Abs(hz - t.Z) < 4.5)
+                double collideDist = 2.0 + t.Width / 2;
+                if (dist < collideDist && Math.Abs(0 - t.Z) < 4.0 + t.Depth / 2)
                 {
-                    Crash();
+                    if (shieldTimer > 0)
+                    {
+                        shieldTimer = 0;
+                        uiShield.Text = "";
+                        dead.Add(t);
+                        score += 50;
+                        continue;
+                    }
+                    HandleCrash();
+                    dead.Add(t);
                 }
             }
-
             foreach (var t in dead)
             {
                 viewport.Children.Remove(t.Visual);
@@ -485,39 +664,214 @@ namespace TurboPulse
             }
         }
 
-        void Crash()
+        void HandleCrash()
         {
-            gameOver = true;
-            gameOverText.Visibility = Visibility.Visible;
-            var parent = gameOverText.Parent as Grid;
-            if (parent != null)
+            lives--;
+            carSpeed *= 0.2;
+            camShakeX = 1.0; camShakeY = 0.5;
+            if (lives <= 0) { GameOver(); }
+        }
+
+        void SpawnCoin()
+        {
+            coinTimer += dt * carSpeed / 25;
+            if (coinTimer >= 1.5 && carSpeed > 5)
             {
-                foreach (var child in parent.Children)
+                coinTimer = 0;
+                if (rnd.NextDouble() > 0.35) return;
+
+                double lane = rnd.Next(0, 4);
+                double xPos = -RoadW / 2 + 3 + lane * (RoadW - 6) / 3;
+                xPos = Math.Min(Math.Max(xPos, -RoadW / 2 + 1), RoadW / 2 - 1);
+                double zPos = -(60 + rnd.NextDouble() * 80);
+
+                var cg = new Model3DGroup();
+                var cM = MeshUtils.CreateCylinder(0.3, 0.05, 12);
+                var cMat = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(255, 200, 0)));
+                var coin = new GeometryModel3D(cM, cMat) { BackMaterial = cMat };
+                coin.Transform = new TranslateTransform3D(0, 0.3, 0);
+                cg.Children.Add(coin);
+
+                var cM2 = MeshUtils.CreateCylinder(0.25, 0.04, 12);
+                var cMat2 = new DiffuseMaterial(new SolidColorBrush(Color.FromRgb(255, 240, 100)));
+                var coin2 = new GeometryModel3D(cM2, cMat2) { BackMaterial = cMat2 };
+                coin2.Transform = new TranslateTransform3D(0, 0.35, 0);
+                cg.Children.Add(coin2);
+
+                var vis = new ModelVisual3D { Content = cg };
+                vis.Transform = new TranslateTransform3D(xPos, 0.3, zPos);
+                viewport.Children.Add(vis);
+
+                coins.Add(new CoinObj
                 {
-                    if (child is TextBlock tb && tb.Name == "restartText")
-                        tb.Visibility = Visibility.Visible;
-                }
+                    Visual = vis, X = xPos, Y = 0.3, Z = zPos,
+                    Collected = false, AnimPhase = rnd.NextDouble() * Math.PI * 2
+                });
             }
         }
 
-        void UpdateCamera()
+        void UpdateCoins(double dt)
         {
-            double camZ = 22 - speed * 0.05;
-            double camY = 8 + speed * 0.02;
-            camera.Position = new Point3D(carX * 0.3, camY, camZ);
-            camera.LookDirection = new Vector3D(-carX * 0.1, -1.5 - speed * 0.01, -10);
+            SpawnCoin();
+            var dead = new List<CoinObj>();
+            foreach (var c in coins)
+            {
+                if (c.Collected || c.Z > 35) { dead.Add(c); continue; }
+                c.AnimPhase += dt * 3;
+
+                double dx = carX - c.X, dz = 0 - c.Z;
+                double dist = Math.Sqrt(dx * dx + dz * dz);
+                if (dist < 2.5 && Math.Abs(0 - c.Z) < 2.5)
+                {
+                    c.Collected = true;
+                    coinCount++;
+                    comboCount++;
+                    comboTimer = 2.0;
+                    double bonus = comboCount > 1 ? comboCount * 5 : 0;
+                    score += 10 + bonus;
+                    dead.Add(c);
+                    continue;
+                }
+
+                double bobY = Math.Sin(c.AnimPhase) * 0.15;
+                var tg = new Transform3DGroup();
+                tg.Children.Add(new RotateTransform3D(
+                    new AxisAngleRotation3D(new Vector3D(0, 1, 0), c.AnimPhase * 60)));
+                tg.Children.Add(new TranslateTransform3D(c.X, 0.3 + bobY, c.Z));
+                c.Visual.Transform = tg;
+            }
+            foreach (var c in dead)
+            {
+                viewport.Children.Remove(c.Visual);
+                coins.Remove(c);
+            }
         }
 
-        void UpdateHUD()
+        void SpawnPowerUp()
         {
-            scoreText.Text = $"Score: {(int)score}";
-            speedText.Text = $"{(int)(speed * 1.5)} km/h";
+            puTimer += dt * carSpeed / 30;
+            if (puTimer >= 8.0 && carSpeed > 20)
+            {
+                puTimer = 0;
+                if (rnd.NextDouble() > 0.4) return;
+
+                string type = rnd.NextDouble() < 0.5 ? "boost" : "shield";
+                double xPos = (rnd.NextDouble() - 0.5) * (RoadW - 6);
+                double zPos = -(60 + rnd.NextDouble() * 60);
+
+                var cg = new Model3DGroup();
+                Color col = type == "boost" ? Color.FromRgb(0, 255, 150) : Color.FromRgb(0, 150, 255);
+
+                var bM = MeshUtils.CreateBox(0.6, 0.4, 0.6);
+                var bMat = new DiffuseMaterial(new SolidColorBrush(col));
+                var box = new GeometryModel3D(bM, bMat) { BackMaterial = bMat };
+                box.Transform = new TranslateTransform3D(0, 0.5, 0);
+                cg.Children.Add(box);
+
+                var gM = MeshUtils.CreateBox(0.3, 0.02, 0.3);
+                var gMat = new EmissiveMaterial(new SolidColorBrush(Color.FromArgb(80, col.R, col.G, col.B)));
+                var glow = new GeometryModel3D(gM, gMat) { BackMaterial = gMat };
+                glow.Transform = new TranslateTransform3D(0, 0.7, 0);
+                cg.Children.Add(glow);
+
+                var vis = new ModelVisual3D { Content = cg };
+                vis.Transform = new TranslateTransform3D(xPos, 0.3, zPos);
+                viewport.Children.Add(vis);
+
+                powerUps.Add(new PowerUp { Visual = vis, X = xPos, Y = 0.5, Z = zPos, Type = type, Collected = false });
+            }
         }
 
-        class ObstacleCar
+        void UpdatePowerUps(double dt)
         {
-            public ModelVisual3D Visual;
-            public double X, Z, Speed;
+            SpawnPowerUp();
+            var dead = new List<PowerUp>();
+            foreach (var p in powerUps)
+            {
+                if (p.Collected || p.Z > 35) { dead.Add(p); continue; }
+
+                double dx = carX - p.X, dz = 0 - p.Z;
+                double dist = Math.Sqrt(dx * dx + dz * dz);
+                if (dist < 2.5 && Math.Abs(0 - p.Z) < 2.5)
+                {
+                    p.Collected = true;
+                    if (p.Type == "boost") { boostTimer = MaxBoost; uiBoost.Text = "BOOST! 🔥"; }
+                    else if (p.Type == "shield") { shieldTimer = MaxShield; uiShield.Text = "SHIELD 🛡️"; }
+                    score += 25;
+                    dead.Add(p);
+                    continue;
+                }
+
+                double rot = stateTimer * 2;
+                var tg = new Transform3DGroup();
+                tg.Children.Add(new RotateTransform3D(new AxisAngleRotation3D(new Vector3D(0, 1, 0), rot * 45)));
+                tg.Children.Add(new TranslateTransform3D(p.X, 0.3 + Math.Sin(rot * 2) * 0.15, p.Z));
+                p.Visual.Transform = tg;
+            }
+            foreach (var p in dead)
+            {
+                viewport.Children.Remove(p.Visual);
+                powerUps.Remove(p);
+            }
+        }
+
+        void UpdateCamera(double dt)
+        {
+            double targetX = carX * 0.4;
+            double targetY = 6 + carSpeed * 0.03;
+            double targetZ = -12 - carSpeed * 0.04;
+
+            double smooth = 4.0;
+            camPosX += (targetX - camPosX + camShakeX) * Math.Min(1, smooth * dt);
+            camPosY += (targetY - camPosY + camShakeY) * Math.Min(1, smooth * dt);
+            camPosZ += (targetZ - camPosZ + camShakeZ) * Math.Min(1, smooth * dt);
+
+            double lookX = carX * 0.2;
+            double lookY = -1.8 - carSpeed * 0.008;
+            double lookZ = 10;
+            camLookX += (lookX - camLookX + camShakeX * 0.3) * Math.Min(1, smooth * dt);
+            camLookY += (lookY - camLookY + camShakeY * 0.3) * Math.Min(1, smooth * dt);
+            camLookZ += (lookZ - camLookZ) * Math.Min(1, smooth * dt);
+
+            camera.Position = new Point3D(camPosX, camPosY, camPosZ);
+            camera.LookDirection = new Vector3D(camLookX, camLookY, camLookZ);
+
+            camShakeX *= Math.Max(0, 1 - 3 * dt);
+            camShakeY *= Math.Max(0, 1 - 3 * dt);
+            camShakeZ *= Math.Max(0, 1 - 3 * dt);
+
+            if (shieldTimer > 0)
+            {
+                shieldTimer -= dt;
+                if (shieldTimer <= 0) { shieldTimer = 0; uiShield.Text = ""; }
+            }
+            if (boostTimer > 0)
+            {
+                uiBoost.Text = $"BOOST! {(int)boostTimer}s";
+            }
+            else uiBoost.Text = "";
+        }
+
+        void UpdateUI()
+        {
+            double speedKmh = carSpeed * 2.0;
+            uiSpeed.Text = $"{(int)speedKmh} km/h";
+            uiScore.Text = $"Score: {(int)score}";
+            uiCoins.Text = $"Coins: {coinCount}" + (comboCount > 1 ? $"  x{comboCount}" : "");
+            string h = "";
+            for (int i = 0; i < lives; i++) h += "\u2665 ";
+            for (int i = lives; i < 3; i++) h += "\u2661 ";
+            uiLives.Text = h.Trim();
+
+            if (lives == 1) uiLives.Foreground = new SolidColorBrush(Color.FromRgb(255, 50, 50));
+            else if (lives == 2) uiLives.Foreground = new SolidColorBrush(Color.FromRgb(255, 200, 50));
+            else uiLives.Foreground = new SolidColorBrush(Color.FromRgb(0, 255, 100));
+
+            if (comboCount > 1)
+                uiCombo.Text = $"COMBO x{comboCount}!";
+            else uiCombo.Text = "";
+
+            totalDist += carSpeed * 0.016;
         }
     }
 }
